@@ -71,15 +71,18 @@ func NewClient(baseURL string, opts ...Option) *Client {
 			Timeout:   5 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
-		MaxIdleConns:        128,
-		MaxIdleConnsPerHost: 64,
-		IdleConnTimeout:     90 * time.Second,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
 	}
 	c := &Client{
 		baseURL:          strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		tenantID:         "default",
 		httpClient:       &http.Client{Timeout: 15 * time.Second, Transport: transport},
-		retryPolicy:      RetryPolicy{MaxAttempts: 1},
+		retryPolicy:      RetryPolicy{MaxAttempts: 3, BaseDelayMs: 100, MaxDelayMs: 2000},
 		maxResponseBytes: defaultMaxResponseBytes,
 	}
 	for _, opt := range opts {
@@ -311,67 +314,180 @@ func (c *Client) UpdateTenantStatus(ctx context.Context, tenantID string, status
 	return &out, nil
 }
 
-func (c *Client) PollTask(ctx context.Context, queueName, workerID string, leaseMs int64, opts *RequestOptions) (map[string]any, error) {
-	tenant := c.tenantID
-	if opts != nil && strings.TrimSpace(opts.TenantID) != "" {
-		tenant = opts.TenantID
+func (c *Client) PollTask(ctx context.Context, queueName, workerID string, leaseMs int64, opts *RequestOptions) (*PollTaskResponse, error) {
+	if strings.TrimSpace(queueName) == "" {
+		return nil, fmt.Errorf("netivot: queueName must not be blank")
 	}
-	var out map[string]any
-	err := c.doJSONWithRetry(ctx, http.MethodPost, "/v1/tasks/poll", map[string]any{
+	if strings.TrimSpace(workerID) == "" {
+		return nil, fmt.Errorf("netivot: workerID must not be blank")
+	}
+	if leaseMs <= 0 {
+		leaseMs = 30_000
+	}
+	var out PollTaskResponse
+	// PollTask claims a task lease; never auto-retry on lost response to avoid double-claiming.
+	rawBody, err := json.Marshal(map[string]any{
 		"queue_name": queueName,
 		"worker_id":  workerID,
 		"lease_ms":   leaseMs,
-	}, map[string]string{"X-Tenant-Id": tenant}, &out)
-	return out, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := c.doJSONOnce(ctx, http.MethodPost, "/v1/tasks/poll", rawBody, c.buildRequestHeaders(opts, ""), &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 func (c *Client) CompleteTask(ctx context.Context, taskID, taskToken string, result map[string]any, opts *RequestOptions) (*ExecutionSnapshot, error) {
-	tenant := c.tenantID
-	if opts != nil && strings.TrimSpace(opts.TenantID) != "" {
-		tenant = opts.TenantID
+	if strings.TrimSpace(taskID) == "" || strings.TrimSpace(taskToken) == "" {
+		return nil, fmt.Errorf("netivot: taskID and taskToken must not be blank")
 	}
 	if result == nil {
 		result = map[string]any{}
 	}
 	var out ExecutionSnapshot
 	path := "/v1/tasks/" + url.PathEscape(taskID) + "/complete"
+	headers := c.buildRequestHeaders(opts, "task-complete:"+taskID+":"+taskToken)
 	if err := c.doJSONWithRetry(ctx, http.MethodPost, path, map[string]any{
 		"task_token": taskToken,
 		"result":     result,
-	}, map[string]string{"X-Tenant-Id": tenant}, &out); err != nil {
+	}, headers, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-func (c *Client) SendSignal(ctx context.Context, correlationID, signalName string, payload map[string]any, opts *RequestOptions) (map[string]any, error) {
+func (c *Client) HeartbeatTask(ctx context.Context, taskID, taskToken string, leaseMs int64, opts *RequestOptions) (bool, error) {
+	if strings.TrimSpace(taskID) == "" || strings.TrimSpace(taskToken) == "" {
+		return false, fmt.Errorf("netivot: taskID and taskToken must not be blank")
+	}
+	if leaseMs <= 0 {
+		leaseMs = 30_000
+	}
+	rawBody, err := json.Marshal(map[string]any{
+		"task_token": taskToken,
+		"lease_ms":   leaseMs,
+	})
+	if err != nil {
+		return false, err
+	}
+	var out struct {
+		Renewed bool `json:"renewed"`
+	}
+	path := "/v1/tasks/" + url.PathEscape(taskID) + "/heartbeat"
+	// Heartbeat is time-bounded by the lease window; fail fast with noRetry.
+	if err := c.doJSONOnce(ctx, http.MethodPost, path, rawBody, c.buildRequestHeaders(opts, ""), &out); err != nil {
+		return false, err
+	}
+	return out.Renewed, nil
+}
+
+func (c *Client) FailTask(ctx context.Context, taskID, taskToken, errorMessage string, opts *RequestOptions) (*ExecutionSnapshot, error) {
+	if strings.TrimSpace(taskID) == "" || strings.TrimSpace(taskToken) == "" {
+		return nil, fmt.Errorf("netivot: taskID and taskToken must not be blank")
+	}
+	var out ExecutionSnapshot
+	path := "/v1/tasks/" + url.PathEscape(taskID) + "/fail"
+	headers := c.buildRequestHeaders(opts, "task-fail:"+taskID+":"+taskToken)
+	if err := c.doJSONWithRetry(ctx, http.MethodPost, path, map[string]any{
+		"task_token":    taskToken,
+		"error_message": errorMessage,
+	}, headers, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) UpdateWorkflow(ctx context.Context, workflowName, executionID, event string, data map[string]any, opts *ResumeOptions) (*ExecutionSnapshot, error) {
+	if strings.TrimSpace(workflowName) == "" || strings.TrimSpace(executionID) == "" || strings.TrimSpace(event) == "" {
+		return nil, fmt.Errorf("netivot: workflowName, executionID, and event must not be blank")
+	}
+	var reqOpts *RequestOptions
+	var idem string
+	if opts != nil {
+		reqOpts = &RequestOptions{TenantID: opts.TenantID, TraceID: opts.TraceID, Traceparent: opts.Traceparent}
+		idem = opts.IdempotencyKey
+	}
+	if strings.TrimSpace(idem) == "" {
+		var err error
+		idem, err = newUUID()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if data == nil {
+		data = map[string]any{}
+	}
+	var out ExecutionSnapshot
+	path := "/v1/workflows/" + url.PathEscape(workflowName) + "/executions/" + url.PathEscape(executionID) + "/update"
+	if err := c.doJSONWithRetry(ctx, http.MethodPost, path, map[string]any{
+		"event": event,
+		"data":  data,
+	}, c.buildRequestHeaders(reqOpts, idem), &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) QueryWorkflow(ctx context.Context, workflowName, executionID, expression string, opts *RequestOptions) (*QueryWorkflowResponse, error) {
+	if strings.TrimSpace(workflowName) == "" || strings.TrimSpace(executionID) == "" || strings.TrimSpace(expression) == "" {
+		return nil, fmt.Errorf("netivot: workflowName, executionID, and expression must not be blank")
+	}
+	var out QueryWorkflowResponse
+	path := "/v1/workflows/" + url.PathEscape(workflowName) + "/executions/" + url.PathEscape(executionID) + "/query"
+	if err := c.doJSONWithRetry(ctx, http.MethodPost, path, map[string]any{
+		"expression": expression,
+	}, c.buildRequestHeaders(opts, ""), &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) buildRequestHeaders(opts *RequestOptions, idempotencyKey string) map[string]string {
 	tenant := c.tenantID
-	if opts != nil && strings.TrimSpace(opts.TenantID) != "" {
-		tenant = opts.TenantID
+	headers := map[string]string{}
+	if opts != nil {
+		if strings.TrimSpace(opts.TenantID) != "" {
+			tenant = opts.TenantID
+		}
+		if strings.TrimSpace(opts.TraceID) != "" {
+			headers["X-Trace-Id"] = opts.TraceID
+		}
+		if strings.TrimSpace(opts.Traceparent) != "" {
+			headers["traceparent"] = opts.Traceparent
+		}
+	}
+	headers["X-Tenant-Id"] = tenant
+	if strings.TrimSpace(idempotencyKey) != "" {
+		headers["Idempotency-Key"] = idempotencyKey
+	}
+	return headers
+}
+
+func (c *Client) SendSignal(ctx context.Context, correlationID, signalName string, payload map[string]any, opts *RequestOptions) (map[string]any, error) {
+	if strings.TrimSpace(correlationID) == "" || strings.TrimSpace(signalName) == "" {
+		return nil, fmt.Errorf("netivot: correlationID and signalName must not be blank")
 	}
 	if payload == nil {
 		payload = map[string]any{}
 	}
 	var out map[string]any
 	path := "/v1/workflows/signals/" + url.PathEscape(correlationID) + "/" + url.PathEscape(signalName)
-	err := c.doJSONWithRetry(ctx, http.MethodPost, path, payload, map[string]string{"X-Tenant-Id": tenant}, &out)
+	err := c.doJSONWithRetry(ctx, http.MethodPost, path, payload, c.buildRequestHeaders(opts, ""), &out)
 	return out, err
 }
 
 func (c *Client) ListHumanTasks(ctx context.Context, opts *RequestOptions) ([]map[string]any, error) {
-	tenant := c.tenantID
-	if opts != nil && strings.TrimSpace(opts.TenantID) != "" {
-		tenant = opts.TenantID
-	}
 	var out []map[string]any
-	err := c.doJSONWithRetry(ctx, http.MethodGet, "/v1/human-tasks", nil, map[string]string{"X-Tenant-Id": tenant}, &out)
+	err := c.doJSONWithRetry(ctx, http.MethodGet, "/v1/human-tasks", nil, c.buildRequestHeaders(opts, ""), &out)
 	return out, err
 }
 
 func (c *Client) CompleteHumanTask(ctx context.Context, taskID string, approved bool, formData map[string]any, opts *RequestOptions) (*ExecutionSnapshot, error) {
-	tenant := c.tenantID
-	if opts != nil && strings.TrimSpace(opts.TenantID) != "" {
-		tenant = opts.TenantID
+	if strings.TrimSpace(taskID) == "" {
+		return nil, fmt.Errorf("netivot: taskID must not be blank")
 	}
 	if formData == nil {
 		formData = map[string]any{}
@@ -381,7 +497,7 @@ func (c *Client) CompleteHumanTask(ctx context.Context, taskID string, approved 
 	if err := c.doJSONWithRetry(ctx, http.MethodPost, path, map[string]any{
 		"approved":  approved,
 		"form_data": formData,
-	}, map[string]string{"X-Tenant-Id": tenant}, &out); err != nil {
+	}, c.buildRequestHeaders(opts, ""), &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

@@ -82,6 +82,23 @@ type Tenant struct {
 	UpdatedAt string         `json:"updated_at"`
 }
 
+type PollTaskResponse struct {
+	Found       bool           `json:"found"`
+	TaskID      string         `json:"task_id,omitempty"`
+	TaskToken   string         `json:"task_token,omitempty"`
+	ExecutionID string         `json:"execution_id,omitempty"`
+	StateName   string         `json:"state_name,omitempty"`
+	Payload     map[string]any `json:"payload,omitempty"`
+	Traceparent string         `json:"traceparent,omitempty"`
+}
+
+type QueryWorkflowResponse struct {
+	ExecutionID  string `json:"executionId"`
+	CurrentState string `json:"currentState"`
+	Status       string `json:"status"`
+	Result       any    `json:"result"`
+}
+
 type StartOptions struct {
 	IdempotencyKey string
 	CorrelationID  string
